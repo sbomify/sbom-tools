@@ -11,7 +11,10 @@
     "glob": "14.0.6",
     "minimatch": "11.0.8",
     "qs": "6.16.0",
-    "tar": "7.5.24",
+    "tar": "8.0.5",
     "undici": "7.29.1"
+  },
+  "patchedDependencies": {
+    "@cyclonedx/cdxgen@12.9.3": "patches/@cyclonedx%2Fcdxgen@12.9.3.patch"
   }
 }

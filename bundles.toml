@@ -265,15 +265,15 @@ env = { JAVA_HOME = "{prefix}/jdk", MAVEN_ARGS = "-Dmaven.repo.local={prefix}/re
   # too (cats pins 1.10.0), and the launcher honours project/build.properties,
   # so shipping 1.x also lets a project select its own.
   [bundle.jvm.upstream.sbt]
-  version = "1.13.1"
+  version = "1.13.2"
   strip_container = true
   into = "sbt"
   [bundle.jvm.upstream.sbt.amd64]
-  url = "https://github.com/sbt/sbt/releases/download/v1.13.1/sbt-1.13.1.tgz"
-  sha256 = "4a20e36c1642b6d5be34ef641d2ed6c8c0d464e6145283730d5566716e4083be"
+  url = "https://github.com/sbt/sbt/releases/download/v1.13.2/sbt-1.13.2.tgz"
+  sha256 = "074d603e6ffded274e59d90e717de785c6912538b477e84f2443124eecb65025"
   [bundle.jvm.upstream.sbt.arm64]
-  url = "https://github.com/sbt/sbt/releases/download/v1.13.1/sbt-1.13.1.tgz"
-  sha256 = "4a20e36c1642b6d5be34ef641d2ed6c8c0d464e6145283730d5566716e4083be"
+  url = "https://github.com/sbt/sbt/releases/download/v1.13.2/sbt-1.13.2.tgz"
+  sha256 = "074d603e6ffded274e59d90e717de785c6912538b477e84f2443124eecb65025"
 
 [bundle.php]
 description = "cdxgen with the PHP runtime and Composer it shells out to"

@@ -353,6 +353,10 @@ def install_from_lockfile(prefix: Path, scratch: Path) -> None:
     """
     for name in ("package.json", "bun.lock"):
         shutil.copy(ROOT / name, prefix / name)
+    # package.json's patchedDependencies point into patches/, and bun refuses
+    # a frozen install when a listed patch file is missing.
+    if (ROOT / "patches").is_dir():
+        shutil.copytree(ROOT / "patches", prefix / "patches", dirs_exist_ok=True)
     # The bun already in the prefix, which the runtime step fetched and checked
     # against its pinned sha256 moments ago. Requiring one on the host instead
     # broke every cdxgen-bearing bundle the first time this ran in CI, where no

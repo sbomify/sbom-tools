@@ -1,5 +1,6 @@
 {
   "name": "sbom-tools-manifests",
+  "version": "26.12.1",
   "private": true,
   "description": "Pins cdxgen where Dependabot can see it. Nothing is built from this; the bundle ships upstream's prebuilt binary, and this file exists so the version is visible to a bot rather than being a literal in bundles.toml.",
   "dependencies": {

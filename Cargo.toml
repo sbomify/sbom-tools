@@ -1,6 +1,6 @@
 [package]
 name = "sbom-tools"
-version = "26.12.1"
+version = "26.12.2"
 edition = "2021"
 publish = false
 

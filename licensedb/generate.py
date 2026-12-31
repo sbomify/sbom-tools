@@ -40,9 +40,11 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
+from itertools import chain
 from pathlib import Path
 from typing import Any, Dict, Iterator, Optional, Tuple
 from urllib.parse import urljoin
@@ -50,12 +52,14 @@ from urllib.parse import urljoin
 import defusedxml.ElementTree as ET  # hardened against XXE; parses untrusted remote XML
 import requests
 from packageurl import PackageURL
+from requests.adapters import HTTPAdapter
 from sbomify_action._enrichment.license_normalizer import (
     extract_dep5_license,
     normalize_rpm_license,
     validate_spdx_expression,
 )
 from sbomify_action._enrichment.lifecycle_data import DISTRO_LIFECYCLE
+from urllib3.util import Retry
 
 logger = logging.getLogger("licensedb")
 
@@ -63,10 +67,46 @@ USER_AGENT = "sbom-tools-licensedb (+https://github.com/sbomify/sbom-tools; hell
 
 SESSION = requests.Session()
 SESSION.headers.update({"User-Agent": USER_AGENT})
+# A source that stays unreachable fails its database, so a blip is ridden out.
+SESSION.mount(
+    "https://",
+    HTTPAdapter(
+        max_retries=Retry(
+            total=4, read=2, backoff_factor=1, status_forcelist=(429, 500, 502, 503, 504), raise_on_status=False
+        )
+    ),
+)
+# These two have a fallback instead, and are asked tens of thousands of times:
+# waiting for each while one is down would take longer than the job may run.
+for host in ("https://changelogs.ubuntu.com/", "https://metadata.ftp-master.debian.org/"):
+    SESSION.mount(host, HTTPAdapter())
+# So one that does not answer is left alone for this many seconds, and the
+# fallback serves meanwhile. changelogs.ubuntu.com turns a client away after 40
+# requests, for just under half a minute, and does not say for how long.
+COPYRIGHT_SERVICE_PAUSE = 30
+copyright_service_back_at = 0.0
 
 # Timeouts
 DEFAULT_TIMEOUT = 30
 DOWNLOAD_TIMEOUT = 120
+
+# What a new database may lose and still replace the last published one. Over
+# the five releases up to 26.12.2 the largest drop was a tenth, in Wolfi, which
+# prunes old packages, and all but one of the others stayed within one percent.
+MIN_SHARE_OF_LAST_PUBLISHED = 0.8
+# How many packages, for each one in the database, may be missing because their
+# copyright file could not be read. The one other drop was this: 26.12.0 went
+# out with 4% of Ubuntu 20.04 lost to failed downloads.
+MAX_UNREADABLE_SHARE = 0.01
+
+
+class SourceError(RuntimeError):
+    """A package index or a copyright file could not be read, which is not the same as there being none."""
+
+
+# Packages left out because their copyright file could not be read, as opposed to
+# those that declare no license. Appended to from the worker threads.
+UNREADABLE_PACKAGES: list[str] = []
 
 
 # =============================================================================
@@ -265,9 +305,11 @@ def fetch_alpine_packages(
                                 origin=pkg_data.get("o"),
                             )
                         break
+            else:
+                raise ValueError("the archive holds no APKINDEX")
 
     except Exception as e:
-        logger.warning(f"Failed to fetch APKINDEX from {url}: {e}")
+        raise SourceError(f"Failed to fetch APKINDEX from {url}: {e}") from e
 
 
 def normalize_alpine_license(license_str: str) -> Optional[str]:
@@ -400,9 +442,11 @@ def fetch_wolfi_packages(arch: str = "x86_64") -> Iterator[ApkPackageInfo]:
                                 origin=pkg_data.get("o"),
                             )
                         break
+            else:
+                raise ValueError("the archive holds no APKINDEX")
 
     except Exception as e:
-        logger.warning(f"Failed to fetch APKINDEX from {url}: {e}")
+        raise SourceError(f"Failed to fetch APKINDEX from {url}: {e}") from e
 
 
 def process_wolfi_package(pkg_info: ApkPackageInfo) -> Optional[PackageMetadata]:
@@ -466,6 +510,8 @@ DEBIAN_CODENAMES = {
     "13": "trixie",
 }
 DEBIAN_COMPONENTS = ["main", "contrib", "non-free", "non-free-firmware"]
+# Firmware was split out of non-free in bookworm.
+DEBIAN_ABSENT = {("bullseye", "non-free-firmware")}
 DEBIAN_POCKETS = ["-updates", ""]  # No -security, that's in security.debian.org
 
 
@@ -522,64 +568,114 @@ def fetch_ubuntu_packages(
 
         yield from parse_deb822(text)
     except Exception as e:
-        logger.warning(f"Failed to fetch {url}: {e}")
+        raise SourceError(f"Failed to fetch {url}: {e}") from e
 
 
-def fetch_copyright_http(filename: str, distro: str = "ubuntu") -> Optional[str]:
-    """Fetch copyright file directly via HTTP (no .deb download needed).
+def deb_source(pkg_info: Dict[str, str]) -> Tuple[str, str]:
+    """Name and version of the source package a binary package was built from.
 
-    URL patterns:
-    - Ubuntu: https://changelogs.ubuntu.com/changelogs/{filename_without_arch}/copyright
-    - Debian: https://metadata.ftp-master.debian.org/changelogs/{section}/{prefix}/{src}/{src}_{ver}_copyright
+    The Source field is there only when either differs from the binary's own,
+    and gives a version only when that does: "gcc-defaults (1.214ubuntu1)". The
+    epoch is dropped, because no file name carries it.
     """
-    # filename is like: pool/main/a/apt/apt_2.4.11_amd64.deb
-    # We need: pool/main/a/apt/apt_2.4.11 (strip arch and .deb)
+    name, _, version = pkg_info.get("Source", "").partition(" ")
+    version = version.strip("() ") or pkg_info["Version"]
+    return name or pkg_info["Package"], version.partition(":")[2] or version
 
-    # Remove .deb extension and architecture suffix
-    base = filename.rsplit(".deb", 1)[0]  # pool/main/a/apt/apt_2.4.11_amd64
-    # Remove architecture (last underscore-separated part)
-    parts = base.rsplit("_", 1)
-    if len(parts) == 2:
-        base = parts[0]  # pool/main/a/apt/apt_2.4.11
 
+def source_copyright_url(pkg_info: Dict[str, str], distro: str) -> str:
+    """Where the distro publishes the copyright file of a package.
+
+    Both services file it under the source package, in the directory the pool
+    keeps the .deb in:
+    - Ubuntu: https://changelogs.ubuntu.com/changelogs/pool/main/a/apt/apt_2.4.11/copyright
+    - Debian: https://metadata.ftp-master.debian.org/changelogs/main/a/apt/apt_2.6.1_copyright
+    """
+    source, version = deb_source(pkg_info)
+    pool_dir = pkg_info["Filename"].rpartition("/")[0]
     if distro == "ubuntu":
-        url = f"https://changelogs.ubuntu.com/changelogs/{base}/copyright"
-    else:
-        # Debian uses a different format: section/prefix/source/source_version_copyright
-        # From pool/main/a/apt/apt_2.4.11 extract components
-        path_parts = base.split("/")
-        if len(path_parts) >= 4:
-            section = path_parts[1]  # main
-            prefix = path_parts[2]  # a
-            rest = "/".join(path_parts[3:])  # apt/apt_2.4.11
-            pkg_ver = rest.split("/")[-1]  # apt_2.4.11
-            url = f"https://metadata.ftp-master.debian.org/changelogs/{section}/{prefix}/{rest.split('/')[0]}/{pkg_ver}_copyright"
-        else:
-            return None
+        return f"https://changelogs.ubuntu.com/changelogs/{pool_dir}/{source}_{version}/copyright"
+    return (
+        f"https://metadata.ftp-master.debian.org/changelogs/{pool_dir.removeprefix('pool/')}/"
+        f"{source}_{version}_copyright"
+    )
 
+
+def fetch_copyright_http(url: str, wait: bool = False) -> Optional[str]:
+    """Fetch a published copyright file, or None when there is none.
+
+    Raises SourceError when the service did not say. It does so at once during
+    the pause that follows, or with `wait` asks when the pause is over.
+    """
+    global copyright_service_back_at
+    pause = copyright_service_back_at - time.monotonic()
+    if pause > 0:
+        if not wait:
+            raise SourceError(f"Did not ask for {url} during a pause")
+        time.sleep(pause)
     try:
         response = SESSION.get(url, timeout=DEFAULT_TIMEOUT)
-        if response.status_code == 200:
-            return response.text
-    except Exception:
-        pass
+        if response.status_code == 404:
+            return None
+        response.raise_for_status()
+        return response.text
+    except requests.RequestException as e:
+        copyright_service_back_at = time.monotonic() + COPYRIGHT_SERVICE_PAUSE
+        raise SourceError(f"Failed to fetch {url}: {e}") from e
 
+
+def by_source(packages: list[Dict[str, str]], distro: str) -> list[list[Dict[str, str]]]:
+    """The packages, grouped by the source they were built from."""
+    groups: Dict[str, list[Dict[str, str]]] = {}
+    for pkg_info in packages:
+        if pkg_info.get("Version") and pkg_info.get("Filename"):
+            groups.setdefault(source_copyright_url(pkg_info, distro), []).append(pkg_info)
+    return list(groups.values())
+
+
+def find_source_license(packages: list[Dict[str, str]], archive_base: str, distro: str) -> Optional[str]:
+    """License of the packages built from one source, which share a copyright file.
+
+    That file is the one the distro publishes, or else the one in the smallest
+    .deb that has it: some only link to the documentation of another. In the
+    databases of Debian 12 and Ubuntu 24.04 no source had two licenses.
+    """
+    url = source_copyright_url(packages[0], distro)
+    text, asked, unreadable = None, True, False
+    try:
+        text = fetch_copyright_http(url)
+    except SourceError as e:
+        logger.debug(e)
+        asked = False
+
+    if not text:
+        for pkg_info in sorted(packages, key=lambda p: int(p.get("Size", 0))):
+            try:
+                text = download_and_extract_deb(pkg_info["Filename"], pkg_info["Package"], archive_base)
+            except SourceError as e:
+                logger.warning(e)
+                unreadable = True
+            if text:
+                break
+
+    # No .deb gave the file: none has it, or one could not be had. Rare enough
+    # to wait for: none has it in 22 of the 38367 sources of Ubuntu 24.04.
+    if not text and not asked:
+        try:
+            text = fetch_copyright_http(url, wait=True)
+        except SourceError as e:
+            logger.warning(e)
+            unreadable = True
+
+    if text:
+        return extract_dep5_license(text)
+    if unreadable:
+        UNREADABLE_PACKAGES.extend(p["Package"] for p in packages)
     return None
 
 
-def download_and_extract_deb(
-    filename: str, package_name: str, archive_base: str = UBUNTU_ARCHIVE_BASE, distro: str = "ubuntu"
-) -> Optional[str]:
-    """Get copyright file, trying HTTP first, then .deb extraction as fallback.
-
-    The HTTP method uses zero disk space. Fallback extracts only the copyright file.
-    """
-    # Try HTTP first (fast, no disk usage)
-    copyright_text = fetch_copyright_http(filename, distro)
-    if copyright_text:
-        return copyright_text
-
-    # Fallback: download and extract from .deb
+def download_and_extract_deb(filename: str, package_name: str, archive_base: str) -> Optional[str]:
+    """Get the copyright file out of a .deb, or None if it has none. Only that file is extracted."""
     url = urljoin(archive_base, filename)
     base_name = package_name.split(":")[0]
 
@@ -626,7 +722,7 @@ def download_and_extract_deb(
                     pass
 
     except Exception as e:
-        logger.debug(f"Failed to extract copyright from {package_name}: {e}")
+        raise SourceError(f"Failed to extract copyright from {package_name}: {e}") from e
 
     return None
 
@@ -647,6 +743,7 @@ def process_ubuntu_package(
     pkg_info: Dict[str, str],
     distro_version: str,
     codename: str,
+    spdx: Optional[str],
 ) -> Optional[PackageMetadata]:
     """Process a single Ubuntu package and extract all metadata."""
     name = pkg_info.get("Package")
@@ -655,13 +752,6 @@ def process_ubuntu_package(
 
     if not name or not version:
         return None
-
-    # Extract license from copyright file
-    spdx = None
-    if filename:
-        copyright_text = download_and_extract_deb(filename, name)
-        if copyright_text:
-            spdx = extract_dep5_license(copyright_text)
 
     # We still require a valid license for inclusion
     if not spdx:
@@ -738,19 +828,18 @@ def fetch_debian_packages(
             if e.response is not None and e.response.status_code == 404:
                 logger.debug(f"Not found: {url}, trying next format...")
                 continue
-            logger.warning(f"Failed to fetch {url}: {e}")
-            return
+            raise SourceError(f"Failed to fetch {url}: {e}") from e
         except Exception as e:
-            logger.warning(f"Failed to fetch {url}: {e}")
-            return
+            raise SourceError(f"Failed to fetch {url}: {e}") from e
 
-    logger.warning(f"No Packages index found for {suite}/{component}")
+    raise SourceError(f"No Packages index found for {suite}/{component}")
 
 
 def process_debian_package(
     pkg_info: Dict[str, str],
     distro_version: str,
     codename: str,
+    spdx: Optional[str],
 ) -> Optional[PackageMetadata]:
     """Process a single Debian package and extract all metadata."""
     name = pkg_info.get("Package")
@@ -759,13 +848,6 @@ def process_debian_package(
 
     if not name or not version:
         return None
-
-    # Extract license from copyright file
-    spdx = None
-    if filename:
-        copyright_text = download_and_extract_deb(filename, name, DEBIAN_ARCHIVE_BASE, distro="debian")
-        if copyright_text:
-            spdx = extract_dep5_license(copyright_text)
 
     # We still require a valid license for inclusion
     if not spdx:
@@ -905,7 +987,7 @@ class RpmPackageInfo:
     packager: Optional[str] = None
 
 
-def fetch_rpm_repomd(repo_url: str) -> Optional[str]:
+def fetch_rpm_repomd(repo_url: str) -> str:
     """Fetch repomd.xml and return the primary.xml.gz href."""
     repomd_url = urljoin(repo_url, "repodata/repomd.xml")
 
@@ -923,23 +1005,19 @@ def fetch_rpm_repomd(repo_url: str) -> Optional[str]:
         for data in root.findall(q("data")):
             if data.get("type") == "primary":
                 location = data.find(q("location"))
-                if location is not None:
+                if location is not None and location.get("href"):
                     # defusedxml ships no stubs, so its elements are Any; the
                     # annotation is where that stops.
-                    href: Optional[str] = location.get("href")
+                    href: str = location.get("href")
                     return href
+        raise ValueError("it names no primary.xml")
     except Exception as e:
-        logger.warning(f"Failed to fetch repomd.xml from {repo_url}: {e}")
-
-    return None
+        raise SourceError(f"Failed to fetch repomd.xml from {repo_url}: {e}") from e
 
 
 def fetch_rpm_packages(repo_url: str) -> Iterator[RpmPackageInfo]:
     """Fetch and parse RPM repository primary.xml (gzip or zstd compressed)."""
     primary_href = fetch_rpm_repomd(repo_url)
-    if not primary_href:
-        return
-
     primary_url = urljoin(repo_url, primary_href)
     logger.info(f"Fetching {primary_url}")
 
@@ -949,18 +1027,13 @@ def fetch_rpm_packages(repo_url: str) -> Iterator[RpmPackageInfo]:
 
         # Handle both gzip and zstd compression
         if primary_href.endswith(".zst"):
-            try:
-                import zstandard as zstd
+            import zstandard as zstd
 
-                dctx = zstd.ZstdDecompressor()
-                # Use streaming decompression for files without content size in header
-                reader = dctx.stream_reader(io.BytesIO(response.content))
-                data = reader.read()
-                reader.close()  # type: ignore[no-untyped-call]
-            except ImportError:
-                logger.warning("zstandard not installed, cannot decompress .zst files")
-                logger.warning("Install with: pip install zstandard")
-                return
+            dctx = zstd.ZstdDecompressor()
+            # Use streaming decompression for files without content size in header
+            reader = dctx.stream_reader(io.BytesIO(response.content))
+            data = reader.read()
+            reader.close()  # type: ignore[no-untyped-call]
         else:
             with gzip.GzipFile(fileobj=io.BytesIO(response.content)) as gz:
                 data = gz.read()
@@ -1030,7 +1103,7 @@ def fetch_rpm_packages(repo_url: str) -> Iterator[RpmPackageInfo]:
             )
 
     except Exception as e:
-        logger.warning(f"Failed to fetch primary.xml from {repo_url}: {e}")
+        raise SourceError(f"Failed to fetch primary.xml from {repo_url}: {e}") from e
 
 
 def process_rpm_package(
@@ -1294,9 +1367,9 @@ def generate_ubuntu_db(
     max_workers = int(os.environ.get("SBOMIFY_LICENSE_DB_WORKERS", "5"))
     logger.info(f"Using {max_workers} parallel workers")
 
-    def process_one(pkg_info: Dict[str, str]) -> Optional[Tuple[str, Dict[str, Any]]]:
+    def process_one(pkg_info: Dict[str, str], spdx: Optional[str]) -> Optional[Tuple[str, Dict[str, Any]]]:
         """Process a single package and return (purl, data) or None."""
-        result = process_ubuntu_package(pkg_info, distro_version, codename)
+        result = process_ubuntu_package(pkg_info, distro_version, codename, spdx)
         if result:
             return (
                 result.purl,
@@ -1317,12 +1390,16 @@ def generate_ubuntu_db(
             )
         return None
 
-    with ThreadPoolExecutor(max_workers=max_workers) as executor:
-        futures = {executor.submit(process_one, pkg): pkg for pkg in all_packages}
+    def process_source(siblings: list[Dict[str, str]]) -> list[Optional[Tuple[str, Dict[str, Any]]]]:
+        """Process the packages of one source."""
+        spdx = find_source_license(siblings, UBUNTU_ARCHIVE_BASE, "ubuntu")
+        return [process_one(pkg_info, spdx) for pkg_info in siblings]
 
-        for future in as_completed(futures):
+    with ThreadPoolExecutor(max_workers=max_workers) as executor:
+        futures = [executor.submit(process_source, siblings) for siblings in by_source(all_packages, "ubuntu")]
+
+        for result in chain.from_iterable(future.result() for future in as_completed(futures)):
             processed += 1
-            result = future.result()
             if result:
                 purl, data = result
                 packages[purl] = data
@@ -1378,6 +1455,8 @@ def generate_debian_db(
     all_packages = []
     seen_names: set[str] = set()
     for component in DEBIAN_COMPONENTS:
+        if (codename, component) in DEBIAN_ABSENT:
+            continue
         for pocket in DEBIAN_POCKETS:
             for pkg_info in fetch_debian_packages(codename, component, pocket):
                 name = pkg_info.get("Package")
@@ -1402,9 +1481,9 @@ def generate_debian_db(
     max_workers = int(os.environ.get("SBOMIFY_LICENSE_DB_WORKERS", "5"))
     logger.info(f"Using {max_workers} parallel workers")
 
-    def process_one(pkg_info: Dict[str, str]) -> Optional[Tuple[str, Dict[str, Any]]]:
+    def process_one(pkg_info: Dict[str, str], spdx: Optional[str]) -> Optional[Tuple[str, Dict[str, Any]]]:
         """Process a single package and return (purl, data) or None."""
-        result = process_debian_package(pkg_info, distro_version, codename)
+        result = process_debian_package(pkg_info, distro_version, codename, spdx)
         if result:
             return (
                 result.purl,
@@ -1425,12 +1504,16 @@ def generate_debian_db(
             )
         return None
 
-    with ThreadPoolExecutor(max_workers=max_workers) as executor:
-        futures = {executor.submit(process_one, pkg): pkg for pkg in all_packages}
+    def process_source(siblings: list[Dict[str, str]]) -> list[Optional[Tuple[str, Dict[str, Any]]]]:
+        """Process the packages of one source."""
+        spdx = find_source_license(siblings, DEBIAN_ARCHIVE_BASE, "debian")
+        return [process_one(pkg_info, spdx) for pkg_info in siblings]
 
-        for future in as_completed(futures):
+    with ThreadPoolExecutor(max_workers=max_workers) as executor:
+        futures = [executor.submit(process_source, siblings) for siblings in by_source(all_packages, "debian")]
+
+        for result in chain.from_iterable(future.result() for future in as_completed(futures)):
             processed += 1
-            result = future.result()
             if result:
                 purl, data = result
                 packages[purl] = data
@@ -1469,7 +1552,7 @@ def generate_debian_db(
     logger.info(f"Total: {total}, Success rate: {len(packages) / max(total, 1) * 100:.1f}%")
 
 
-def resolve_mirror_url(mirror_list_url: str) -> Optional[str]:
+def resolve_mirror_url(mirror_list_url: str) -> str:
     """Resolve a mirror.list URL to the actual repository URL.
 
     Amazon Linux uses mirror.list files that return the actual repo URL with GUID.
@@ -1485,9 +1568,9 @@ def resolve_mirror_url(mirror_list_url: str) -> Optional[str]:
             if not repo_url.endswith("/"):
                 repo_url += "/"
             return repo_url
+        raise ValueError("it is empty")
     except Exception as e:
-        logger.warning(f"Failed to resolve mirror list {mirror_list_url}: {e}")
-    return None
+        raise SourceError(f"Failed to resolve mirror list {mirror_list_url}: {e}") from e
 
 
 def generate_rpm_db(
@@ -1507,15 +1590,9 @@ def generate_rpm_db(
     for repo_url in repos:
         if repo_url.startswith("mirror:"):
             mirror_list_url = repo_url[7:]  # Remove "mirror:" prefix
-            resolved = resolve_mirror_url(mirror_list_url)
-            if resolved:
-                resolved_repos.append(resolved)
+            resolved_repos.append(resolve_mirror_url(mirror_list_url))
         else:
             resolved_repos.append(repo_url)
-
-    if not resolved_repos:
-        logger.error(f"No repositories resolved for {distro} {distro_version}")
-        sys.exit(1)
 
     repos = resolved_repos
 
@@ -1599,6 +1676,38 @@ def generate_rpm_db(
 # =============================================================================
 
 
+def package_count(database: Path) -> int:
+    """How many packages a database holds."""
+    with gzip.open(database, "rt", encoding="utf-8") as f:
+        return len(json.load(f)["packages"])
+
+
+def refusal(database: Path, last_published: Optional[Path], allow_shrink: bool) -> Optional[str]:
+    """Why a finished database must not be published, or None if it may be.
+
+    A database replaces the one before it, and sbomify-action cannot tell a
+    package that has no license from one that went missing.
+    """
+    count = package_count(database)
+    if count == 0:
+        return "the database is empty"
+    if allow_shrink:
+        return None
+    if len(UNREADABLE_PACKAGES) > count * MAX_UNREADABLE_SHARE:
+        return (
+            f"{len(UNREADABLE_PACKAGES)} packages could not be read, and the database holds {count}. "
+            "Pass --allow-shrink to write it without them."
+        )
+    if last_published:
+        before = package_count(last_published)
+        if count < before * MIN_SHARE_OF_LAST_PUBLISHED:
+            return (
+                f"the database holds {count} packages, and the last published one {before}. "
+                "Pass --allow-shrink if they are meant to be gone."
+            )
+    return None
+
+
 def main() -> None:
     """CLI entry point for license database generation."""
     parser = argparse.ArgumentParser(
@@ -1628,26 +1737,50 @@ def main() -> None:
         default=None,
         help="Maximum number of packages to process (for testing)",
     )
+    parser.add_argument(
+        "--last-published",
+        type=Path,
+        default=None,
+        help="Database this one would replace; a much smaller result is refused",
+    )
+    parser.add_argument(
+        "--allow-shrink",
+        action="store_true",
+        help="Write the database however many packages it lost; an unreachable source still fails",
+    )
 
     args = parser.parse_args()
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 
+    # The normalizer builds its table of license names on first use, and the
+    # packages are processed by several threads. Two of them building it at once
+    # is an AttributeError somewhere in the middle, so it is built here.
+    validate_spdx_expression("MIT")
+
     output_path = args.output
     if not str(output_path).endswith(".gz"):
         output_path = Path(str(output_path) + ".gz")
 
-    if args.distro == "alpine":
-        generate_alpine_db(args.version, output_path, args.max_packages)
-    elif args.distro == "wolfi":
-        # Wolfi is rolling release, version is ignored
-        generate_wolfi_db(output_path, args.max_packages)
-    elif args.distro == "debian":
-        generate_debian_db(args.version, output_path, args.max_packages)
-    elif args.distro == "ubuntu":
-        generate_ubuntu_db(args.version, output_path, args.max_packages)
-    else:
-        generate_rpm_db(args.distro, args.version, output_path, args.max_packages)
+    # Written aside, and moved into place only once it may be published.
+    with tempfile.TemporaryDirectory(dir=output_path.parent) as staging:
+        database = Path(staging) / output_path.name
+
+        if args.distro == "alpine":
+            generate_alpine_db(args.version, database, args.max_packages)
+        elif args.distro == "wolfi":
+            # Wolfi is rolling release, version is ignored
+            generate_wolfi_db(database, args.max_packages)
+        elif args.distro == "debian":
+            generate_debian_db(args.version, database, args.max_packages)
+        elif args.distro == "ubuntu":
+            generate_ubuntu_db(args.version, database, args.max_packages)
+        else:
+            generate_rpm_db(args.distro, args.version, database, args.max_packages)
+
+        if reason := refusal(database, args.last_published, args.allow_shrink):
+            sys.exit(f"Refusing to write {output_path}: {reason}")
+        database.replace(output_path)
 
 
 if __name__ == "__main__":

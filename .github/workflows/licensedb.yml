@@ -8,7 +8,8 @@
 #
 #   push to master   the "rolling" pre-release, when licensedb/ changed
 #   published tag    that release's assets
-#   dispatch         whichever tag is named, rolling by default
+#   dispatch         whichever tag is named, rolling by default. Start it on
+#                    master: on a tag it can only serve the release of that tag
 #
 # Only a change to licensedb/ rebuilds rolling. The Ubuntu and Debian
 # databases take hours, and a syft bump has no bearing on them.
@@ -32,10 +33,17 @@ on:
         description: "Release to upload to"
         required: false
         default: "rolling"
+      allow_shrink:
+        description: "Publish a database although it lost many packages"
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: read
 
+# The jobs here restore no Actions cache, for the reason build.yml gives: what
+# they run ends in a published file.
 jobs:
   # Offline: the generator's version lists against sbomify-action's lifecycle
   # table, and the PURL keys the action looks packages up by.
@@ -46,8 +54,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
-          enable-cache: true
-          cache-dependency-glob: licensedb/uv.lock
+          enable-cache: false
       - run: uv run --locked --project licensedb pytest licensedb
 
   # The matrix is derived from the generator's own configuration rather than
@@ -63,10 +70,22 @@ jobs:
       tag: ${{ steps.tag.outputs.tag }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # the history of master, to look the commit up in
+
+      # The databases are signed and published as this repository, so what
+      # built them has to be code that reached master, whichever ref the run
+      # was started on.
+      - name: Refuse to publish from unreviewed code
+        run: |
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/master; then
+            echo "::error::$GITHUB_SHA is not on master, so it is not published" >&2
+            exit 1
+          fi
+
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
-          enable-cache: true
-          cache-dependency-glob: licensedb/uv.lock
+          enable-cache: false
 
       - name: Resolve matrix
         id: resolve
@@ -81,6 +100,9 @@ jobs:
           } >> "$GITHUB_OUTPUT"
           uv run --locked --project licensedb licensedb/matrix.py --distros "$DISTROS" --pretty
 
+      # Rolling is what master makes, as in build.yml: a run on another ref would
+      # replace it with the work of an older generator. A release can be served
+      # from master as well, for a database it lacks.
       - name: Resolve the release to upload to
         id: tag
         env:
@@ -93,6 +115,11 @@ jobs:
             workflow_dispatch) TAG="${INPUT_TAG:-rolling}" ;;
             *)                 TAG=rolling ;;
           esac
+          if [ "$EVENT" != "release" ] && [ "$GITHUB_REF" != "refs/heads/master" ] \
+            && { [ "$TAG" = "rolling" ] || [ "$GITHUB_REF" != "refs/tags/$TAG" ]; }; then
+            echo "::error::$GITHUB_REF cannot publish to $TAG; start this workflow on master" >&2
+            exit 1
+          fi
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           echo "Uploading to release: $TAG"
 
@@ -100,8 +127,6 @@ jobs:
     name: ${{ matrix.distro }}-${{ matrix.version }}
     needs: prepare-matrix
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
     strategy:
       fail-fast: false
       matrix: ${{ fromJson(needs.prepare-matrix.outputs.matrix) }}
@@ -109,18 +134,43 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
-          enable-cache: true
-          cache-dependency-glob: licensedb/uv.lock
+          enable-cache: false
 
+      # The newest copy on any release, which is what the new one has to
+      # measure up to. A distro release nobody has published yet has none.
+      # Not being able to tell stops the job, before the hours of generating.
+      - name: Fetch the last published database
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ASSET: ${{ matrix.distro }}-${{ matrix.version }}.json.gz
+        run: |
+          URL="$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+            --jq '[.[] | select(.draft | not) | .assets[] | select(.name == env.ASSET)]
+              | sort_by(.updated_at) | last | .browser_download_url // empty')"
+          if [ -n "$URL" ]; then
+            echo "comparing with $URL"
+            curl -fsSL --retry 3 -o last-published.json.gz "$URL"
+          else
+            echo "::notice::$ASSET has not been published before, so there is nothing to compare with"
+          fi
+
+      # Fails, and so publishes nothing, when a source could not be read or the
+      # result is much smaller than the last one. The database already on the
+      # release stays. A smaller one that is right goes out through a dispatch
+      # with allow_shrink.
       - name: Generate
         env:
           DISTRO: ${{ matrix.distro }}
           VERSION: ${{ matrix.version }}
+          ALLOW_SHRINK: ${{ inputs.allow_shrink && 'yes' || '' }}
         run: |
+          set --
+          if [ -f last-published.json.gz ]; then set -- --last-published last-published.json.gz; fi
           uv run --locked --project licensedb licensedb/generate.py \
             --distro "$DISTRO" \
             --version "$VERSION" \
-            --output "$DISTRO-$VERSION.json.gz"
+            --output "$DISTRO-$VERSION.json.gz" \
+            ${ALLOW_SHRINK:+--allow-shrink} "$@"
 
       - name: Upload artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -129,9 +179,31 @@ jobs:
           path: ${{ matrix.distro }}-${{ matrix.version }}.json.gz
           retention-days: 7
 
+  # Apart from the jobs that unpack other people's packages: this one can write
+  # to every release and sign, and only handles the finished files. It waits for
+  # all of them, and goes on without those that failed.
+  publish:
+    name: Sign and publish
+    needs: [prepare-matrix, generate]
+    if: ${{ !cancelled() && needs.prepare-matrix.result == 'success' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write # OIDC identity for keyless attestation
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: license-db-*
+          merge-multiple: true
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: "*.json.gz"
+
       - name: Upload to release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ needs.prepare-matrix.outputs.tag }}
-          ASSET: ${{ matrix.distro }}-${{ matrix.version }}.json.gz
-        run: gh release upload "$TAG" "$ASSET" --clobber
+        run: gh release upload "$TAG" ./*.json.gz --clobber --repo "$GITHUB_REPOSITORY"

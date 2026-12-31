@@ -1,0 +1,75 @@
+---
+# What has to hold before a change is merged. build.yml signs and publishes what
+# it builds, so it starts with master; a pin that does not download or a tool
+# that no longer compiles is found here, on the pull request that brings it.
+name: Tests
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  # Offline: the guards inside the other workflows, how a bundle is put
+  # together, and how the cdxgen launcher starts bun.
+  test:
+    name: Test the workflows and the launcher
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # The license database generator's environment, which has pytest.
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+          cache-dependency-glob: licensedb/uv.lock
+      - run: uv run --locked --project licensedb pytest tests
+      # The version go.mod pins, which the bundles are built with as well.
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - run: go test ./cmd/...
+
+  # A version bump changes the URL through its template but not the digest
+  # beside it, and a stale digest stops the build. Catching it here says which
+  # pin needs refreshing; catching it during assembly says only that a
+  # download was refused.
+  pins:
+    name: Verify the pinned digests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - run: python scripts/check_digests.py
+
+  # On one architecture, and nothing is published. PHP is left to build.yml,
+  # because no bot bumps it.
+  compile:
+    name: Compile the tools and assemble a bundle
+    if: github.event_name == 'pull_request' # build.yml does it on master
+    runs-on: ubuntu-latest
+    env:
+      CGO_ENABLED: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      # `tool` is every tool the go.mod pins. osv-scanner can require a newer Go
+      # than the root module, and setup-go sets GOTOOLCHAIN=local, which would
+      # refuse it.
+      - run: |
+          mkdir dist
+          go build -o dist/ tool
+          GOTOOLCHAIN=auto go build -C tools/osv-scanner -o "$PWD/dist/" tool
+          go build -o dist/cdxgen-launcher-linux-amd64 ./cmd/cdxgen
+          mv dist/syft dist/syft-linux-amd64
+      - run: cargo build --locked --package cargo-cyclonedx --bin cargo-cyclonedx
+      # Installs cdxgen from bun.lock with its patch, as jvm, php and dotnet do.
+      - run: python3 scripts/assemble_bundle.py --bundle cdxgen --arch amd64

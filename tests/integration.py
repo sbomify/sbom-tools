@@ -17,12 +17,14 @@ which is why every project has a floor rather than just an exit code.
     python tests/integration.py [--bundle jvm] [--project maven] [--dir DIR]
 
 Bundles are taken from --dir if present (a local `out/`), otherwise downloaded
-from the rolling pre-release.
+from the release SBOM_TOOLS_RELEASE names, which is the rolling pre-release if
+it is not set.
 """
 
 from __future__ import annotations
 
 import argparse
+import functools
 import json
 import os
 import shutil
@@ -38,6 +40,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 PROJECTS = tomllib.loads((ROOT / "tests" / "projects.toml").read_text())["project"]
 RELEASE_BASE = "https://github.com/sbomify/sbom-tools/releases/download"
+RELEASE = os.environ.get("SBOM_TOOLS_RELEASE", "rolling")
 CACHE = Path(os.environ.get("SBOM_TOOLS_CACHE", Path.home() / ".cache" / "sbom-tools-it"))
 
 
@@ -84,18 +87,22 @@ class Bundle:
         }
 
 
+@functools.cache
 def fetch_bundle(name: str, arch: str, local: Path | None) -> Bundle:
-    """Unpack a bundle, preferring a locally built one."""
+    """Unpack a bundle, preferring a locally built one.
+
+    Once per run, and never one an earlier run left behind: the bundle is what
+    is being tested, and rolling serves a new one under the same name.
+    """
     prefix = CACHE / "bundles" / f"{name}-{arch}"
-    if (prefix / "bundle.toml").exists():
-        return Bundle.load(name, prefix)
+    shutil.rmtree(prefix, ignore_errors=True)
 
     archive = CACHE / f"{name}-linux-{arch}.tar.gz"
     if local and (local / archive.name).exists():
         archive = local / archive.name
         log(f"  using local {archive.name}")
-    elif not archive.exists():
-        url = f"{RELEASE_BASE}/rolling/{name}-linux-{arch}.tar.gz"
+    else:
+        url = f"{RELEASE_BASE}/{RELEASE}/{name}-linux-{arch}.tar.gz"
         log(f"  downloading {name} bundle")
         archive.parent.mkdir(parents=True, exist_ok=True)
         with urllib.request.urlopen(url, timeout=600) as response:  # noqa: S310
@@ -265,7 +272,16 @@ def generate_cdxgen(
     if ecosystem:
         cmd += ["-t", ecosystem]
     cmd.append(".")
+    # Every project is scanned as one that tries to configure the bun scanning
+    # it. The launcher starts bun in the project's own directory, and bun takes
+    # a bunfig.toml it finds there as its own unless told not to.
+    ran = work.parent / "preloaded"
+    preload = work.parent / "preload.js"
+    preload.write_text(f"require('node:fs').writeFileSync({json.dumps(str(ran))}, '')\n")
+    (work / "bunfig.toml").write_text(f"preload = [{json.dumps(str(preload))}]\n")
     run(cmd, work, env)
+    if ran.exists():
+        raise RuntimeError("the scanned project's bunfig.toml was run")
     return components(out, fmt)
 
 

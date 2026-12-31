@@ -14,8 +14,7 @@
     "minimatch": "11.0.10",
     "qs": "6.16.0",
     "semver": "7.8.6",
-    "tar": "8.0.5",
-    "undici": "7.29.1"
+    "tar": "8.0.5"
   },
   "patchedDependencies": {
     "@cyclonedx/cdxgen@12.9.3": "patches/@cyclonedx%2Fcdxgen@12.9.3.patch"

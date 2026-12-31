@@ -109,7 +109,9 @@ def main() -> int:
                 path.write_text(updated)
                 touched.append(path.name)
         print(f"\nrewrote {len(rewritten)} digest(s) in {', '.join(sorted(touched))}")
-        return 0
+        print("They are of what was just downloaded: compare them with the ones the vendor publishes.")
+        # One that was unreachable still has the digest it had.
+        return 0 if len(rewritten) == len(stale) else 1
 
     if stale:
         print(f"\n{len(stale)} pin(s) need attention. Run with --update to refresh them.", file=sys.stderr)

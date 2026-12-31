@@ -57,14 +57,14 @@ jobs:
         with:
           python-version: "3.13"
 
-      # Cloned projects and unpacked bundles, keyed on the manifests that
-      # decide them. Keycloak alone is a 90MB clone.
-      - name: Cache projects and bundles
+      # The cloned projects only; Keycloak alone is a 90MB clone. The bundle is
+      # what is being tested, so it is downloaded every time.
+      - name: Cache the projects
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: ~/.cache/sbom-tools-it
-          key: it-${{ matrix.bundle }}-${{ matrix.arch }}-${{ hashFiles('tests/projects.toml', 'bundles.toml') }}
-          restore-keys: it-${{ matrix.bundle }}-${{ matrix.arch }}-
+          path: ~/.cache/sbom-tools-it/projects
+          key: it-projects-${{ matrix.bundle }}-${{ matrix.arch }}-${{ hashFiles('tests/projects.toml') }}
+          restore-keys: it-projects-${{ matrix.bundle }}-${{ matrix.arch }}-
 
       - name: Run
         if: github.event.inputs.bundle == '' || github.event.inputs.bundle == matrix.bundle

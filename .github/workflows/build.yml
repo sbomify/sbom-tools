@@ -32,23 +32,57 @@ on:
 permissions:
   contents: read
 
-# One publish to a given release at a time. Every run that is not a release
-# writes the same rolling assets, and each bundle goes up as an archive plus its
-# attestation in two separate uploads. Overlapping runs interleave those, so the
+# One publish to a given release at a time. Every run on master writes the same
+# rolling assets, and each bundle goes up as an archive plus its attestation in
+# two separate uploads. Overlapping runs interleave those, so the
 # rolling release can end up serving one build's archive next to another build's
 # attestation, and every consumer then refuses the bundle because the digests do
 # not match. Queue rather than cancel: a run cancelled between its two uploads
 # leaves exactly that mismatch behind.
+#
+# A run on any other ref publishes nothing and queues by itself: a group holds
+# one waiting run, and a newer one takes the place of the build of master.
 concurrency:
-  group: build-${{ github.event_name == 'release' && github.event.release.tag_name || 'rolling' }}
+  group: >-
+    build-${{ github.event_name == 'release' && github.event.release.tag_name
+    || github.ref == 'refs/heads/master' && 'rolling' || github.ref }}
   cancel-in-progress: false
 
 jobs:
+  # Consumers trust every bundle this workflow signs on master or on a tag, so
+  # the commit has to be one that was reviewed, which here means one that
+  # reached master. Rolling is built from master itself: a run on a tag would
+  # sign with the tag's name and put an older build over the current one.
+  #
+  # Only what publishes waits for this. The builds still run for a dispatch on
+  # a branch, which is how to find out whether it compiles. Who may create or
+  # move a tag is for a repository ruleset to say; this does not replace one.
+  #
+  # Here and in the other guards master is spelled out in full, because git
+  # takes `origin/master` for the tag of that name if somebody made one.
+  reviewed:
+    name: Refuse to publish unreviewed code
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # the history of master, to look the commit up in
+      - run: |
+          if [ "$GITHUB_EVENT_NAME" != "release" ] && [ "$GITHUB_REF" != "refs/heads/master" ]; then
+            echo "::error::rolling is published from master only, not from $GITHUB_REF" >&2
+            exit 1
+          fi
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/master; then
+            echo "::error::$GITHUB_SHA is not on master, so it is not published" >&2
+            exit 1
+          fi
+
   # Created once here rather than by whichever job gets there first: several
   # jobs racing to create one tag means several failures to swallow, and
   # swallowing them would hide a real one too.
   prepare-rolling:
     name: Ensure the rolling pre-release exists
+    needs: reviewed
     if: github.event_name != 'release'
     runs-on: ubuntu-latest
     permissions:
@@ -108,17 +142,21 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      # setup-go caches the module and build caches keyed on the lockfile.
-      # Every tool but osv-scanner shares one go.sum, so a warm cache from any
-      # of them speeds up the rest: an unchanged dependency graph is a cache
-      # hit. The Go version comes from the same module, since osv-scanner can
-      # require a newer one than the toolchain the go bundle ships.
+      # No job in this workflow restores an Actions cache. What is built here
+      # is signed, an entry can have been written by any other workflow on
+      # master, including the one that builds other people's projects, and the
+      # lockfiles vouch for what is downloaded, not for what is restored.
+      # Hashing an entry afterwards is too late: unpacking it can already
+      # write outside its own directory.
+      #
+      # The Go version comes from the same module as the tool, since
+      # osv-scanner can require a newer one than the toolchain the go bundle
+      # ships.
       - name: Set up Go
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: ${{ env.MODDIR }}/go.mod
-          cache: true
-          cache-dependency-path: ${{ env.MODDIR }}/go.sum
+          cache: false
 
       - name: Resolve the pinned module path and version
         id: pin
@@ -339,41 +377,19 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends musl-tools
 
-      - name: Cache the cargo registry and build
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: cargo-${{ matrix.goarch }}-${{ hashFiles('Cargo.lock') }}
-          restore-keys: cargo-${{ matrix.goarch }}-
-
-      - name: Resolve the pinned version
-        id: pin
-        run: |
-          # `cargo install <crate>` resolves from crates.io and ignores the
-          # manifest in the working directory, so without an explicit
-          # --version this would build whatever is newest and quietly defeat
-          # the pin. Cargo.lock is the pin; read it.
-          VERSION=$(python3 -c "
-          import tomllib, pathlib
-          lock = tomllib.loads(pathlib.Path('Cargo.lock').read_text())
-          print(next(p['version'] for p in lock['package'] if p['name'] == 'cargo-cyclonedx'))
-          ")
-          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-
       - name: Build
         run: |
           mkdir -p dist
-          # --locked additionally builds the crate's own recorded dependency
-          # versions rather than re-resolving them.
+          # Built as a dependency of this repository, so Cargo.lock here
+          # decides every crate that is compiled in and its checksum.
+          # `cargo install` would use the lockfile packed inside the crate
+          # instead, and a security bump here would never reach the binary.
           # --target musl: statically linked, so the binary does not depend on
           # whatever libc happens to be in the container it is unpacked into.
-          cargo install cargo-cyclonedx \
-            --version "${{ steps.pin.outputs.version }}" --locked \
-            --target "${{ matrix.target }}" --root ./cargo-out
-          cp cargo-out/bin/cargo-cyclonedx "dist/cargo-cyclonedx-linux-${{ matrix.goarch }}"
+          cargo build --release --locked \
+            --package cargo-cyclonedx --bin cargo-cyclonedx \
+            --target "${{ matrix.target }}"
+          cp "target/${{ matrix.target }}/release/cargo-cyclonedx" "dist/cargo-cyclonedx-linux-${{ matrix.goarch }}"
 
       - name: Smoke test
         run: |
@@ -403,8 +419,9 @@ jobs:
   # over a binary that is only an ingredient.
   assemble:
     name: bundle ${{ matrix.bundle }} (${{ matrix.arch }})
-    needs: [prepare-rolling, build-go, build-rust, build-php]
-    if: always() && needs.build-go.result == 'success' && needs.build-rust.result == 'success'
+    needs: [reviewed, prepare-rolling, build-go, build-rust, build-php]
+    if: always() && needs.reviewed.result == 'success'
+      && needs.build-go.result == 'success' && needs.build-rust.result == 'success'
       && needs.build-php.result == 'success'
     # Assembled on the architecture being assembled for. Building arm64 on an
     # amd64 runner meant the pinned bun in the prefix could not be executed, so
@@ -432,29 +449,6 @@ jobs:
           pattern: tool-*-${{ matrix.arch }}
           path: dist
           merge-multiple: true
-
-      # The vendor toolchains each bundle unpacks -- a 190MB JDK, a larger
-      # .NET SDK, Go, Rust, Gradle, Maven, sbt, bun. Fourteen jobs were
-      # fetching all of it from vendor CDNs on every build, for artifacts
-      # pinned to an exact digest and therefore incapable of changing.
-      #
-      # Keyed per bundle, not per architecture. Sharing one key across the
-      # seven bundle jobs meant they raced for it -- six lost with "Unable to
-      # reserve cache with key ..., another job may be creating this cache" --
-      # and the winner saved only the subset it had downloaded. The next build
-      # then found nothing and fetched everything again, which is how the first
-      # version of this cache managed to never once hit.
-      #
-      # bundles.toml holds the pins, so a version bump changes the key and the
-      # new artifact is fetched once. Entries are named by digest and re-hashed
-      # before use, so a restored cache can only ever supply the exact bytes
-      # the manifest asks for.
-      - name: Cache the pinned vendor downloads
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.cache/sbom-tools/downloads
-          key: vendor-${{ matrix.bundle }}-${{ matrix.arch }}-${{ hashFiles('bundles.toml') }}
-          restore-keys: vendor-${{ matrix.bundle }}-${{ matrix.arch }}-
 
       - name: Assemble
         run: python3 scripts/assemble_bundle.py --bundle ${{ matrix.bundle }} --arch ${{ matrix.arch }}

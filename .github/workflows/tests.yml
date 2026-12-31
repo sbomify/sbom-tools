@@ -1,0 +1,31 @@
+---
+# Offline checks of what no bundle build exercises: the guards inside the other
+# workflows, and how the cdxgen launcher starts bun.
+name: Tests
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Test the workflows and the launcher
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # The license database generator's environment, which has pytest.
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+          cache-dependency-glob: licensedb/uv.lock
+      - run: uv run --locked --project licensedb pytest tests
+      # The version go.mod pins, which the bundles are built with as well.
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - run: go test ./cmd/...

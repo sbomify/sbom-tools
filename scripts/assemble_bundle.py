@@ -116,10 +116,10 @@ def die(message: str) -> None:
 #: Where verified downloads are kept between runs.
 #:
 #: Every bundle pulls its toolchain from the vendor -- a 190MB JDK, a .NET SDK
-#: larger than that, Go, Rust, Gradle, Maven, sbt, bun -- and CI assembles
-#: fourteen bundles. Without this each job fetched all of it again from the
-#: vendor's CDN on every build, for artifacts pinned to an exact digest and
-#: therefore incapable of changing.
+#: larger than that, Go, Rust, Gradle, Maven, sbt, bun. Assembling a second time
+#: on one machine need not fetch it again: the artifacts are pinned to an exact
+#: digest and therefore incapable of changing. CI starts from nothing instead,
+#: because what it assembles is signed.
 DOWNLOAD_CACHE = Path(
     os.environ.get("SBOM_TOOLS_DOWNLOAD_CACHE", Path.home() / ".cache" / "sbom-tools" / "downloads")
 )

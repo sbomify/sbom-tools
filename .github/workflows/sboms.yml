@@ -109,11 +109,58 @@ env:
   PROD_PRODUCT_ID: raHPDyGlhgBJ
 
 jobs:
+  # The jobs below sign as this repository and upload as it, and they run a
+  # script from the commit that was built. A finished Build says nothing about
+  # which commit that was, so it has to be one that reached master.
+  #
+  # The commit is settled here, once, and the jobs below check out that commit
+  # rather than look a tag up again: a branch can have the same name, and either
+  # can move in between.
+  reviewed:
+    name: Refuse to describe unreviewed code
+    if: >-
+      github.event_name == 'workflow_dispatch'
+      || github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    outputs:
+      sha: ${{ steps.commit.outputs.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # the history of master, and the tags
+      - id: commit
+        env:
+          TAG: ${{ inputs.tag }}
+          BUILT: ${{ github.event.workflow_run.head_sha || github.sha }}
+          # The release tag as the jobs below take it, empty for rolling.
+          RELEASE: ${{ (github.event.workflow_run.event == 'release' && github.event.workflow_run.head_branch) || inputs.tag || (github.ref_type == 'tag' && github.ref_name) || '' }}
+        run: |
+          # They publish to production under any name they are given, and the
+          # rolling releases have a tag too. Up to 26.10.2 tags began with
+          # `tools-`.
+          case "$RELEASE" in
+            '' | v[0-9]* | tools-[0-9]*) ;;
+            *)
+              echo "::error::$RELEASE names no version; leave the tag empty to describe rolling" >&2
+              exit 1
+              ;;
+          esac
+          if [ -n "$TAG" ]; then
+            git show-ref --verify "refs/tags/$TAG" # a name, not `v1~2`
+            BUILT="$(git rev-parse --verify "refs/tags/$TAG^{commit}")"
+          fi
+          if ! git merge-base --is-ancestor "$BUILT" refs/remotes/origin/master; then
+            echo "::error::$BUILT is not on master, so nothing is signed for it" >&2
+            exit 1
+          fi
+          echo "sha=$BUILT" >> "$GITHUB_OUTPUT"
+
   # ---------------------------------------------------------------------
   # What we build from.
   # ---------------------------------------------------------------------
   sources:
     name: source ${{ matrix.name }}
+    needs: reviewed
     if: >-
       github.event_name == 'workflow_dispatch'
       || github.event.workflow_run.conclusion == 'success'
@@ -171,7 +218,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event.workflow_run.head_sha || inputs.tag || github.sha }}
+          ref: ${{ needs.reviewed.outputs.sha }}
 
       # workflow_run always runs the workflow from the default branch but
       # checks out the commit that was built, so the first run after adding a
@@ -268,6 +315,7 @@ jobs:
   # ---------------------------------------------------------------------
   bundles:
     name: bundle ${{ matrix.bundle }}
+    needs: reviewed
     if: >-
       github.event_name == 'workflow_dispatch'
       || github.event.workflow_run.conclusion == 'success'
@@ -290,6 +338,8 @@ jobs:
           - {bundle: php, prod_id: AMKIbLWTtZ07, staging_id: ZW3G2b8Gc3Ul}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.reviewed.outputs.sha }}
 
       - id: cfg
         env:
@@ -303,6 +353,7 @@ jobs:
             {
               echo "is_prod=true"
               echo "release=${TAG}"
+              echo "built_on=refs/tags/${TAG}"
               echo "version=${TAG#v}"
               echo "api_base_url=https://app.sbomify.com"
               echo "oidc_audience=sbomify.com"
@@ -311,6 +362,7 @@ jobs:
             {
               echo "is_prod=false"
               echo "release=rolling"
+              echo "built_on=refs/heads/master"
               echo "version=${HEAD_SHA:0:7}"
               echo "api_base_url=https://stage.sbomify.com"
               echo "oidc_audience=stage.sbomify.com"
@@ -328,25 +380,45 @@ jobs:
       # amd64 only. The two architectures hold the same tools at the same
       # versions and differ in machine code, which an SBOM does not describe --
       # two documents would differ only in their file hashes.
+      #
+      # Nothing is unpacked before build.yml is known to have built it: the
+      # scanner runs in a job that can sign as this repository, and what it
+      # finds is signed below. The signature has to name the ref it was built
+      # on: the release tag, or master for rolling. A tag can move, so for a
+      # release it has to name the commit settled above as well.
+      #
+      # gh finds the signature by the digest of the file it was given. The copy
+      # on the release would not do for rolling, where a newer build can replace
+      # the archive and its signature between two downloads.
+      #
+      # Every build of the same bytes adds a signature, and gh looks at the
+      # newest 30 only. A release needs its own, so it asks for as many as gh
+      # allows.
       - name: Unpack the published bundle and describe it with its own syft
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BUNDLE: ${{ matrix.bundle }}
+          RELEASE: ${{ steps.cfg.outputs.release }}
+          BUILT_ON: ${{ steps.cfg.outputs.built_on }}
+          COMMIT: ${{ needs.reviewed.outputs.sha }}
         run: |
           set -euo pipefail
-          ASSET="${{ matrix.bundle }}-linux-amd64.tar.gz"
-          gh release download "${{ steps.cfg.outputs.release }}" --repo "$GITHUB_REPOSITORY" \
-            --pattern "$ASSET" --dir . --clobber
+          set -- --cert-identity "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/.github/workflows/build.yml@$BUILT_ON"
+          if [ "$BUILT_ON" != "refs/heads/master" ]; then set -- "$@" --source-digest "$COMMIT"; fi
+          # The second is the scanner, from the bundle whose whole purpose is
+          # to carry it.
+          for ASSET in "$BUNDLE-linux-amd64.tar.gz" syft-linux-amd64.tar.gz; do
+            gh release download "$RELEASE" --repo "$GITHUB_REPOSITORY" \
+              --pattern "$ASSET" --dir . --clobber
+            gh attestation verify "$ASSET" --repo "$GITHUB_REPOSITORY" --limit 1000 "$@"
+          done
           PREFIX="$PWD/unpacked"
-          mkdir -p "$PREFIX"
-          tar xzf "$ASSET" -C "$PREFIX"
-          # The scanner, from the bundle whose whole purpose is to carry it.
-          gh release download "${{ steps.cfg.outputs.release }}" --repo "$GITHUB_REPOSITORY" \
-            --pattern "syft-linux-amd64.tar.gz" --dir . --clobber
-          mkdir -p scanner
+          mkdir -p "$PREFIX" scanner
+          tar xzf "$BUNDLE-linux-amd64.tar.gz" -C "$PREFIX"
           tar xzf syft-linux-amd64.tar.gz -C scanner
           ./scanner/bin/syft scan "dir:$PREFIX" \
-            -o "cyclonedx-json=$PWD/bundle-${{ matrix.bundle }}.cdx.json" \
-            --source-name "sbom-tools-${{ matrix.bundle }}"
+            -o "cyclonedx-json=$PWD/bundle-$BUNDLE.cdx.json" \
+            --source-name "sbom-tools-$BUNDLE"
 
       # Libraries linked into a static binary leave nothing on disk for syft
       # to find, so the build records them inside the bundle and they are

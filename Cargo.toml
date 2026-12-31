@@ -6,6 +6,7 @@ publish = false
 
 # Nothing here is compiled as a library. The package exists so cargo-cyclonedx
 # is pinned in Cargo's own manifest, where Dependabot maintains it, and so
-# `cargo install --locked` builds exactly what Cargo.lock records.
+# `cargo build --locked --package cargo-cyclonedx` compiles exactly what
+# Cargo.lock records, transitive crates included.
 [dependencies]
 cargo-cyclonedx = "=0.5.10"

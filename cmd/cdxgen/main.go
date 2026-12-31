@@ -56,7 +56,12 @@ func main() {
 
 	// Exec rather than spawn: cdxgen's exit code and signals are the caller's
 	// to see, and an extra process in between only obscures them.
-	argv := append([]string{bun, entry}, os.Args[1:]...)
+	//
+	// bun configures itself from the working directory, which here is the
+	// project being scanned: a bunfig.toml there can name a script to run
+	// first, and a .env there sets variables. A project is only to be read,
+	// so bun gets an empty config and is told to leave .env files alone.
+	argv := append([]string{bun, "--config=" + os.DevNull, "--no-env-file", entry}, os.Args[1:]...)
 	if err := syscall.Exec(bun, argv, os.Environ()); err != nil {
 		fail("cannot run %s: %v", bun, err)
 	}
